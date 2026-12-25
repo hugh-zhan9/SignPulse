@@ -27,8 +27,26 @@ public enum RenewalDecision: Equatable, Sendable {
 }
 
 public enum RenewalEngine {
-    public static let freshProfileReuseHours: Double = 156.0 // 6.5 days
+    public static let freshProfileReuseHours: Double = 160.0
+    public static let maxMinimumValidHours: Double = 156.0
+    public static let waitingForDeviceRetryMinutes: Int = 5
     public static let warnUnreachableHours: Double = 24.0
+
+    public static func minimumValidHours(for renewBeforeHours: Double) -> Double {
+        min(max(renewBeforeHours + 24.0, 96.0), maxMinimumValidHours)
+    }
+
+    public static func nextCheckIntervalMinutes(
+        baseIntervalMinutes: Int,
+        apps: [ManagedAppConfig],
+        records: [String: AppRuntimeRecord]
+    ) -> Int {
+        let clampedBase = max(5, baseIntervalMinutes)
+        let hasWaiting = apps.contains { app in
+            app.enabled && records[app.id.uuidString]?.lastOutcome == .waitingForDevice
+        }
+        return hasWaiting ? min(clampedBase, waitingForDeviceRetryMinutes) : clampedBase
+    }
 
     public static func effectiveExpiration(
         record: AppRuntimeRecord,
@@ -221,7 +239,7 @@ public enum RenewalEngine {
             guard parsed.covers(deviceUDID: targetDevice.udid) else {
                 throw DeviceManagerError.commandFailed("新描述文件未包含目标设备 UDID：\(targetDevice.udid)")
             }
-            let minValidHours = max(settings.renewBeforeHours + 24.0, 96.0)
+            let minValidHours = Self.minimumValidHours(for: settings.renewBeforeHours)
             let newRemainingHours = parsed.expirationDate.timeIntervalSinceNow / 3600.0
             guard newRemainingHours >= minValidHours else {
                 throw DeviceManagerError.commandFailed(

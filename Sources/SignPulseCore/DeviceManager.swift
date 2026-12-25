@@ -103,6 +103,23 @@ public enum DeviceManager {
         throw DeviceManagerError.ambiguousDevices(iosPhysical)
     }
 
+    public static func probeReachabilityArguments(
+        deviceUDID: String,
+        bundleID: String? = nil,
+        timeout: Int = 18
+    ) -> [String] {
+        var args = [
+            "devicectl", "device", "info", "apps",
+            "--device", deviceUDID,
+            "--timeout", "\(timeout)",
+            "--json-output", "-",
+        ]
+        if let bundleID, !bundleID.isEmpty {
+            args.append(contentsOf: ["--bundle-id", bundleID])
+        }
+        return args
+    }
+
     public static func probeReachability(
         device: PairedDevice,
         bundleID: String? = nil,
@@ -110,10 +127,7 @@ public enum DeviceManager {
         timeout: Int = 18
     ) async -> DeviceReachability {
         let env = ProcessRunner.buildEnvironment(developerDir: developerDir)
-        var args = ["devicectl", "device", "info", "apps", "--device", device.udid, "--timeout", "\(timeout)", "--json-output", "-"]
-        if let bundleID, !bundleID.isEmpty {
-            args.insert(contentsOf: ["--bundle-id", bundleID], at: 5)
-        }
+        let args = probeReachabilityArguments(deviceUDID: device.udid, bundleID: bundleID, timeout: timeout)
         let output = await ProcessRunner.run(
             executable: "/usr/bin/xcrun",
             arguments: args,

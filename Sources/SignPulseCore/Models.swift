@@ -9,8 +9,8 @@ public struct GlobalSettings: Codable, Equatable, Sendable {
     public var defaultDeviceUDID: String?
 
     public static let `default` = GlobalSettings(
-        renewBeforeHours: 48,
-        checkIntervalMinutes: 60,
+        renewBeforeHours: 144,
+        checkIntervalMinutes: 15,
         developerDir: "/Applications/Xcode.app/Contents/Developer",
         notificationsEnabled: true,
         showDaysInMenuBar: true,
@@ -18,8 +18,8 @@ public struct GlobalSettings: Codable, Equatable, Sendable {
     )
 
     public init(
-        renewBeforeHours: Double = 48,
-        checkIntervalMinutes: Int = 60,
+        renewBeforeHours: Double = 144,
+        checkIntervalMinutes: Int = 15,
         developerDir: String = "/Applications/Xcode.app/Contents/Developer",
         notificationsEnabled: Bool = true,
         showDaysInMenuBar: Bool = true,

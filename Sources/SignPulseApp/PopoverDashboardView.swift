@@ -18,6 +18,9 @@ struct PopoverDashboardView: View {
         }
         .frame(width: 404)
         .background(.ultraThinMaterial)
+        .onAppear {
+            Task { await model.refreshReachabilityIfStale() }
+        }
     }
 
     // MARK: - Header
@@ -46,9 +49,9 @@ struct PopoverDashboardView: View {
                 }
                 HStack(spacing: 5) {
                     Circle()
-                        .fill(Color.green)
+                        .fill(model.isFastRetryingForDevice ? Color.orange : Color.green)
                         .frame(width: 5.5, height: 5.5)
-                    Text("守护运行中 · \(model.nextCheckCountdownText)")
+                    Text("\(model.isFastRetryingForDevice ? "等待同 Wi-Fi" : "守护运行中") · \(model.lastCheckSummaryText) · \(model.nextCheckCountdownText)")
                         .font(.system(size: 10.5))
                         .foregroundStyle(.secondary)
                         .monospacedDigit()
@@ -181,7 +184,7 @@ struct PopoverDashboardView: View {
     private var footerBar: some View {
         HStack(spacing: 10) {
             Button {
-                Task { await model.checkAllDueApps(reason: "手动检查") }
+                Task { await model.checkAllDueApps(reason: "手动检查", refreshReachability: true) }
             } label: {
                 Label("全部检查", systemImage: "bolt.shield")
                     .font(.system(size: 11.5, weight: .medium))

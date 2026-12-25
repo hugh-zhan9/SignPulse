@@ -76,7 +76,7 @@ struct SettingsAndLogsWindowView: View {
                     VStack(alignment: .leading, spacing: 2) {
                         Text("SignPulse 后台守护运行中")
                             .font(.system(size: 12.5, weight: .semibold))
-                        Text("启动于 \(Self.timeFormatter.string(from: model.startedAt)) · \(model.nextCheckCountdownText) · 已监听定时 / 休眠唤醒 / Wi-Fi 恢复")
+                        Text("启动于 \(Self.timeFormatter.string(from: model.startedAt)) · \(model.lastCheckSummaryText) · \(model.nextCheckCountdownText)\(model.isFastRetryingForDevice ? "（手机离线快速重试中）" : "")")
                             .font(.system(size: 11))
                             .foregroundStyle(.secondary)
                     }
@@ -301,7 +301,7 @@ struct SettingsAndLogsWindowView: View {
                 )
             }
 
-            Section("续签策略") {
+            Section {
                 Picker(
                     "提前续签窗口",
                     selection: Binding(
@@ -309,10 +309,11 @@ struct SettingsAndLogsWindowView: View {
                         set: { value in model.updateSettings { $0.renewBeforeHours = Double(value) } }
                     )
                 ) {
-                    Text("到期前 24 小时（第 6 天）").tag(24)
-                    Text("到期前 36 小时").tag(36)
-                    Text("到期前 48 小时（第 5 天，推荐）").tag(48)
+                    Text("每天同 Wi-Fi 自动续回 7 天（满 24 小时，推荐）").tag(144)
                     Text("到期前 72 小时（第 4 天）").tag(72)
+                    Text("到期前 48 小时（第 5 天）").tag(48)
+                    Text("到期前 36 小时").tag(36)
+                    Text("到期前 24 小时（第 6 天）").tag(24)
                 }
 
                 Picker(
@@ -322,9 +323,10 @@ struct SettingsAndLogsWindowView: View {
                         set: { value in model.updateSettings { $0.checkIntervalMinutes = value } }
                     )
                 ) {
-                    Text("每 15 分钟").tag(15)
+                    Text("每 5 分钟").tag(5)
+                    Text("每 15 分钟（推荐）").tag(15)
                     Text("每 30 分钟").tag(30)
-                    Text("每 60 分钟（推荐）").tag(60)
+                    Text("每 60 分钟").tag(60)
                     Text("每 120 分钟").tag(120)
                 }
 
@@ -340,6 +342,12 @@ struct SettingsAndLogsWindowView: View {
                         Text("\(dev.name)（\(dev.udid)）").tag(dev.udid)
                     }
                 }
+            } header: {
+                Text("续签策略")
+            } footer: {
+                Text("存在待续签应用且手机暂不在同一 Wi-Fi 时，会自动加速至每 5 分钟重试一次，连回后即自动无线续签。")
+                    .font(.system(size: 11))
+                    .foregroundStyle(.secondary)
             }
 
             Section("工具链与数据目录") {

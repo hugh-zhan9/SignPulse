@@ -3,6 +3,91 @@ import XCTest
 @testable import SignPulseCore
 
 final class SignPulseCoreTests: XCTestCase {
+    func testDailyRenewalDefaults() {
+        XCTAssertEqual(GlobalSettings.default.renewBeforeHours, 144)
+        XCTAssertEqual(GlobalSettings.default.checkIntervalMinutes, 15)
+        XCTAssertEqual(GlobalSettings(), .default)
+    }
+
+    func testMinimumValidHoursForNewProfile() {
+        XCTAssertEqual(RenewalEngine.minimumValidHours(for: 24), 96)
+        XCTAssertEqual(RenewalEngine.minimumValidHours(for: 48), 96)
+        XCTAssertEqual(RenewalEngine.minimumValidHours(for: 72), 96)
+        XCTAssertEqual(RenewalEngine.minimumValidHours(for: 120), 144)
+
+        let minimum = RenewalEngine.minimumValidHours(for: 144)
+        XCTAssertEqual(minimum, 156)
+        XCTAssertGreaterThanOrEqual(167.9, minimum)
+        XCTAssertLessThan(143, minimum)
+    }
+
+    func testDailyRenewalDecision() {
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        for hours in [145.0, 144.0, 143.0] {
+            let record = AppRuntimeRecord(
+                appID: UUID(),
+                expirationDate: now.addingTimeInterval(hours * 3600),
+                lastInstalledAt: now.addingTimeInterval((hours - 168) * 3600),
+                lastOutcome: .succeeded
+            )
+            let decision = RenewalEngine.decide(
+                record: record,
+                deviceUDID: nil,
+                localProfiles: [],
+                renewBeforeHours: 144,
+                force: false,
+                now: now
+            )
+            switch decision {
+            case .skipValid:
+                XCTAssertGreaterThanOrEqual(hours, 144)
+            case .renew:
+                XCTAssertEqual(hours, 143)
+            }
+        }
+    }
+
+    func testNextCheckIntervalMinutes() {
+        var app = ManagedAppConfig(
+            displayName: "DemoApp",
+            projectPath: "/tmp/DemoApp.xcodeproj",
+            scheme: "DemoApp",
+            bundleID: "com.example.demoapp",
+            teamID: "TEAM123456"
+        )
+        var state = SignPulseState()
+        XCTAssertEqual(RenewalEngine.nextCheckIntervalMinutes(baseIntervalMinutes: 30, apps: [app], records: state.records), 30)
+        XCTAssertEqual(RenewalEngine.nextCheckIntervalMinutes(baseIntervalMinutes: 3, apps: [], records: [:]), 5)
+
+        state.setRecord(AppRuntimeRecord(appID: app.id, lastOutcome: .waitingForDevice))
+        XCTAssertEqual(RenewalEngine.nextCheckIntervalMinutes(baseIntervalMinutes: 30, apps: [app], records: state.records), 5)
+
+        app.enabled = false
+        XCTAssertEqual(RenewalEngine.nextCheckIntervalMinutes(baseIntervalMinutes: 30, apps: [app], records: state.records), 30)
+
+        app.enabled = true
+        state.setRecord(AppRuntimeRecord(appID: app.id, lastOutcome: .failed))
+        XCTAssertEqual(RenewalEngine.nextCheckIntervalMinutes(baseIntervalMinutes: 30, apps: [app], records: state.records), 30)
+    }
+
+    func testProbeReachabilityArgumentsKeepDeviceValueAdjacent() {
+        let withBundle = DeviceManager.probeReachabilityArguments(
+            deviceUDID: "UDID-123",
+            bundleID: "io.suhui.ios",
+            timeout: 18
+        )
+        let deviceFlagIdx = withBundle.firstIndex(of: "--device")
+        XCTAssertNotNil(deviceFlagIdx)
+        XCTAssertEqual(withBundle[deviceFlagIdx! + 1], "UDID-123")
+
+        let bundleFlagIdx = withBundle.firstIndex(of: "--bundle-id")
+        XCTAssertNotNil(bundleFlagIdx)
+        XCTAssertEqual(withBundle[bundleFlagIdx! + 1], "io.suhui.ios")
+
+        let withoutBundle = DeviceManager.probeReachabilityArguments(deviceUDID: "UDID-123", bundleID: nil, timeout: 18)
+        XCTAssertNil(withoutBundle.firstIndex(of: "--bundle-id"))
+    }
+
     func testHealthEvaluationAndFormatting() {
         let now = Date(timeIntervalSince1970: 1_800_000_000)
         let appID = UUID()

@@ -40,6 +40,7 @@ final class AppModel {
     }
 
     private var schedulerTask: Task<Void, Never>?
+    private var scheduledIntervalMinutes: Int = 0
     private var clockTask: Task<Void, Never>?
     private var activeQueueTask: Task<Void, Never>?
     private var pendingJobs: [(appID: UUID, force: Bool)] = []
@@ -47,7 +48,7 @@ final class AppModel {
     private let pathQueue = DispatchQueue(label: "dev.signpulse.app.netmonitor")
     private var networkDebounceTask: Task<Void, Never>?
     private var wakeObserver: NSObjectProtocol?
-    private var lastNetworkSatisfied = false
+    private var lastNetworkSatisfied: Bool?
 
     init(store: StateStore = StateStore()) {
         self.store = store
@@ -71,6 +72,22 @@ final class AppModel {
     var primaryReachability: DeviceReachability? {
         guard let dev = primaryDevice else { return nil }
         return reachabilityByUDID[dev.udid]
+    }
+
+    var effectiveLastCheckAt: Date? {
+        lastCheckAllAt ?? state.records.values.compactMap(\.lastCheckedAt).max()
+    }
+
+    var activeCheckIntervalMinutes: Int {
+        RenewalEngine.nextCheckIntervalMinutes(
+            baseIntervalMinutes: config.settings.checkIntervalMinutes,
+            apps: config.apps,
+            records: state.records
+        )
+    }
+
+    var isFastRetryingForDevice: Bool {
+        activeCheckIntervalMinutes < max(5, config.settings.checkIntervalMinutes)
     }
 
     var overallHealth: SignatureHealth {
@@ -145,15 +162,27 @@ final class AppModel {
 
     func restartScheduler() {
         schedulerTask?.cancel()
-        let minutes = max(5, config.settings.checkIntervalMinutes)
+        let minutes = activeCheckIntervalMinutes
+        scheduledIntervalMinutes = minutes
         nextCheckAt = Date().addingTimeInterval(TimeInterval(minutes * 60))
         schedulerTask = Task { [weak self] in
             while !Task.isCancelled {
                 try? await Task.sleep(for: .seconds(minutes * 60))
                 guard !Task.isCancelled else { break }
-                await self?.checkAllDueApps(reason: "定时巡检")
-                self?.nextCheckAt = Date().addingTimeInterval(TimeInterval(minutes * 60))
+                await self?.checkAllDueApps(reason: "定时巡检", refreshReachability: true)
+                guard !Task.isCancelled, let self else { break }
+                if self.activeCheckIntervalMinutes != minutes {
+                    self.restartScheduler()
+                    break
+                }
+                self.nextCheckAt = Date().addingTimeInterval(TimeInterval(minutes * 60))
             }
+        }
+    }
+
+    private func syncSchedulerInterval() {
+        if activeCheckIntervalMinutes != scheduledIntervalMinutes {
+            restartScheduler()
         }
     }
 
@@ -169,6 +198,7 @@ final class AppModel {
             Task { @MainActor [weak self] in
                 try? await Task.sleep(for: .seconds(8))
                 guard let self else { return }
+                self.now = Date()
                 self.appendLog(appID: nil, appName: "系统", level: .info, message: "检测到 Mac 从休眠唤醒，执行状态检查")
                 await self.refreshDevices(probeReachability: true)
                 await self.checkAllDueApps(reason: "唤醒检查")
@@ -183,17 +213,18 @@ final class AppModel {
             let satisfied = path.status == .satisfied && (path.usesInterfaceType(.wifi) || path.usesInterfaceType(.wiredEthernet))
             Task { @MainActor [weak self] in
                 guard let self else { return }
-                let becameConnected = satisfied && !self.lastNetworkSatisfied
+                let previous = self.lastNetworkSatisfied
                 self.lastNetworkSatisfied = satisfied
-                guard becameConnected else { return }
+                guard previous == false && satisfied else { return }
                 self.networkDebounceTask?.cancel()
                 self.networkDebounceTask = Task { [weak self] in
                     try? await Task.sleep(for: .seconds(6))
                     guard !Task.isCancelled, let self else { return }
+                    self.now = Date()
                     let hasDue = self.config.apps.contains { app in
                         guard app.enabled else { return false }
                         let h = self.health(for: app)
-                        return h == .dueSoon || h == .critical
+                        return h == .dueSoon || h == .critical || self.state.record(for: app.id).lastOutcome == .waitingForDevice
                     }
                     await self.refreshDevices(probeReachability: true)
                     if hasDue {
@@ -208,6 +239,14 @@ final class AppModel {
     }
 
     // MARK: - Device Probing
+
+    func refreshReachabilityIfStale(maxAgeSeconds: TimeInterval = 120) async {
+        now = Date()
+        if let reach = primaryReachability, Date().timeIntervalSince(reach.checkedAt) <= maxAgeSeconds {
+            return
+        }
+        await refreshDevices(probeReachability: true)
+    }
 
     func refreshDevices(probeReachability: Bool) async {
         guard !isRefreshingDevices else { return }
@@ -246,10 +285,11 @@ final class AppModel {
 
     // MARK: - Renewal Scheduling (Serialized Queue)
 
-    func checkAllDueApps(reason: String) async {
+    func checkAllDueApps(reason: String, refreshReachability: Bool = false) async {
+        now = Date()
         guard !isRunningCheckAll else { return }
         isRunningCheckAll = true
-        lastCheckAllAt = Date()
+        lastCheckAllAt = now
         defer { isRunningCheckAll = false }
 
         if pairedDevices.isEmpty {
@@ -258,8 +298,6 @@ final class AppModel {
         syncMissingLocalProfiles()
 
         let enabledApps = config.apps.filter(\.enabled)
-        guard !enabledApps.isEmpty else { return }
-
         var queuedCount = 0
         for app in enabledApps {
             let rec = state.record(for: app.id)
@@ -293,6 +331,18 @@ final class AppModel {
         persistState()
         if queuedCount > 0 {
             appendLog(appID: nil, appName: "调度", level: .info, message: "\(reason)：已将 \(queuedCount) 个待续签应用加入串行队列")
+        } else {
+            if refreshReachability {
+                await refreshDevices(probeReachability: true)
+            }
+            if reason == "手动检查" {
+                if enabledApps.isEmpty {
+                    appendLog(appID: nil, appName: "调度", level: .info, message: "手动检查：当前没有已启用的托管应用")
+                } else {
+                    let remaining = HealthEvaluator.formatRemaining(expirationDate: soonestExpirationDate, now: Date())
+                    appendLog(appID: nil, appName: "调度", level: .info, message: "手动检查：全部启用应用签名有效（最短剩余 \(remaining)），无需续签")
+                }
+            }
         }
     }
 
@@ -326,6 +376,7 @@ final class AppModel {
                 self.queuedAppIDs.remove(job.appID)
                 await self.executeSingleRenewal(appID: job.appID, force: job.force)
             }
+            self.syncSchedulerInterval()
         }
     }
 
@@ -375,7 +426,13 @@ final class AppModel {
             if result.outcome == .succeeded {
                 var existingSet = reachabilityByUDID[udid]?.installedBundleIDs ?? []
                 existingSet.insert(app.bundleID)
-                reachabilityByUDID[udid] = DeviceReachability(device: dev, reachable: true, installedBundleIDs: existingSet, detail: "在线")
+                reachabilityByUDID[udid] = DeviceReachability(
+                    device: dev,
+                    reachable: true,
+                    installedBundleIDs: existingSet,
+                    installedDeveloperApps: reachabilityByUDID[udid]?.installedDeveloperApps ?? [],
+                    detail: "在线"
+                )
             } else if result.outcome == .waitingForDevice {
                 reachabilityByUDID[udid] = DeviceReachability(device: dev, reachable: false, installedBundleIDs: [], detail: "暂不可达")
             }
@@ -454,20 +511,28 @@ final class AppModel {
         appendLog(appID: nil, appName: removed.displayName, level: .info, message: "已移除托管项目")
         persistConfig()
         persistState()
+        syncSchedulerInterval()
     }
 
     func toggleAppEnabled(id: UUID) {
         guard let idx = config.apps.firstIndex(where: { $0.id == id }) else { return }
         config.apps[idx].enabled.toggle()
         persistConfig()
+        syncSchedulerInterval()
     }
 
     func updateSettings(_ mutate: (inout GlobalSettings) -> Void) {
         let oldInterval = config.settings.checkIntervalMinutes
+        let oldRenewBefore = config.settings.renewBeforeHours
         mutate(&config.settings)
         persistConfig()
         if config.settings.checkIntervalMinutes != oldInterval {
             restartScheduler()
+        }
+        if config.settings.renewBeforeHours != oldRenewBefore {
+            Task { [weak self] in
+                await self?.checkAllDueApps(reason: "续签策略更新")
+            }
         }
     }
 
@@ -482,15 +547,27 @@ final class AppModel {
         primaryReachability?.installedDeveloperApps ?? []
     }
 
+    var lastCheckSummaryText: String {
+        guard let last = effectiveLastCheckAt else { return "尚未巡检" }
+        return "上次 \(Self.shortClockFormatter.string(from: last))"
+    }
+
     var nextCheckCountdownText: String {
         guard let nextCheckAt else { return "已就绪" }
+        let suffix = isFastRetryingForDevice ? "后重试" : "后检查"
         let mins = Int(ceil(nextCheckAt.timeIntervalSince(now) / 60.0))
-        if mins <= 0 { return "即将检查" }
+        if mins <= 0 { return isFastRetryingForDevice ? "即将重试" : "即将检查" }
         if mins >= 60 {
-            return "\(mins / 60)小时\(mins % 60 > 0 ? " \(mins % 60)分" : "")后检查"
+            return "\(mins / 60)小时\(mins % 60 > 0 ? " \(mins % 60)分" : "")\(suffix)"
         }
-        return "\(mins) 分钟后检查"
+        return "\(mins) 分钟\(suffix)"
     }
+
+    private static let shortClockFormatter: DateFormatter = {
+        let f = DateFormatter()
+        f.dateFormat = "HH:mm"
+        return f
+    }()
 
     func refreshInspectorData(probeDevice: Bool = true) async {
         let profiles = await Task.detached(priority: .userInitiated) {
